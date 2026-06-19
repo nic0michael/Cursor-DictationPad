@@ -1,0 +1,165 @@
+# DictationPad — product specification
+
+## Source of truth (spec vs implementation detail)
+
+- **This document** defines **product goals**, **behavior**, **permissions**, and **canonical runtime assumptions** (single local server, port, database *role*, STT constraints, API documentation expectations).
+- **`TechStack.md`** (same folder) defines **pinned versions**, **script conventions**, **DB operator tooling** (DB Browser, `sqlite-web`), and **feasibility / implementation ordering**.  
+- **Normative alignment:** The **approved** implementation matches **`TechStack.md`**. Earlier drafts mentioned **JVM**, **H2**, and **port 8008**; those are **superseded** by the Python stack below and **port `8000`**. If anything in an older appendix still says otherwise, **this spec (§4, §7, §10–12) and `TechStack.md` win**.
+
+**Spec version:** 1.5  
+
+---
+
+## 1. Summary
+
+**DictationPad** is a small **browser-based** text editor that runs against a **self-hosted server on the user’s laptop**. **v1 support target:** **laptops** running **Windows 11** or **Ubuntu Linux** (current **LTS** or **interim** release supported by the project README—pin exact Ubuntu versions there). It supports **plain text** and **Markdown (`.md`)**, with **speech-to-text (STT)** from the **microphone** using a **preferred Whisper-based** pipeline (offline, open weights). There is **no text-to-speech or other audio output**—input is voice; output is on-screen text only.
+
+The web app is served at **`http://localhost:8000`** (server **binds to port 8000** by default; alternate ports documented in README if **8000** is in use).
+
+## 2. Goals
+
+- Edit **plain text** and **Markdown** files (save/load as `.md` or `.txt` as appropriate).
+- **Dictation**: capture **mic audio**, transcribe with **OpenAI Whisper** (or compatible implementations—see §6) **offline** using **free, open-source** inference and **openly licensed model weights** (no cloud STT APIs for v1).
+- **English only** for STT and UI copy (v1).
+- **Run locally** on one **supported laptop** (§4): browser talks to **`localhost:8000`** (or configured alternate).
+- **Simple authentication**: **user id** + **password** stored in an embedded **SQLite** database; each account has a boolean permission **`IsAdministrator`**. Administrators use an **Admin** tab to **add/remove users** and edit **application settings**; non-admins use editor + dictation only (no admin tab).
+
+## 3. Non-goals (v1)
+
+- TTS, sound effects, or any **audio playback** feature.
+- Multi-language STT or UI.
+- Mobile-native apps (browser on desktop is enough).
+- **Official support** for host OSes other than **Windows 11** and **Ubuntu** on laptops in v1 (e.g. **macOS**, **ChromeOS**, **Windows 10**, tablets)—they may work but are **out of scope** for v1 **test and documentation** unless explicitly added later.
+- High availability, clustering, or multi-tenant cloud deployment.
+- OAuth/SAML/enterprise SSO (simple form login is enough).
+
+## 4. Runtime and connectivity
+
+| Requirement | Detail |
+|-------------|--------|
+| **Supported hosts (v1)** | **Laptops** running **Windows 11** (x64; **ARM64** document if tested) or **Ubuntu** (document **LTS** preference, e.g. **24.04**, in README). **CI and manual QA** should cover **both** OS families. |
+| **HTTP port** | Application listens on **port `8000`** by default. Users open **`http://localhost:8000`** in the browser. If **8000** is unavailable, use a documented alternate (e.g. **8001**). |
+| **Deployment** | Single **self-hosted** **Python** process on the **developer/user laptop** (HTTP API, static SPA, sessions, and **STT** in one process—see §11). |
+| **Client** | **Desktop web browser** on the same machine: **Chrome**, **Edge**, or **Firefox** (current and previous major release per README). **Microphone** access is required for dictation; document **permission** and **HTTPS/localhost** behavior for both OSes. |
+| **Network** | **No public internet** required for core use: STT models and app assets are **local**. Browser uses **loopback** to reach the server. |
+| **HTTPS** | Optional on localhost; mic access may require **secure context** in some browsers—implementation note: `https://localhost:8000` with dev cert or browser flags as documented in the project README. |
+| **Start / stop** | **Ubuntu:** **`start.sh`** / **`stop.sh`** at **repository root** (bash). **Windows 11:** **`start.ps1`** / **`stop.ps1`** (PowerShell). Optional **Git Bash** on Windows for **`.sh`** where documented—see **`TechStack.md`**. |
+
+## 5. Document model and Markdown
+
+- Documents are **files** on disk (or a single data directory) managed by the server, exposed via API to the client.
+- **Markdown** is stored as **UTF-8** `.md` (and plain text as `.txt` if needed).
+- **Heading convention:** use **Markdown level-2 headings** (`## Section title`) as the **primary structural heading** for sections inside a document (**level 1** reserved for document title if present).
+
+## 6. Speech-to-text (STT) — **Whisper preferred**
+
+| Constraint | Detail |
+|--------------|--------|
+| **Engine (preferred)** | **Whisper** (OpenAI architecture) using **local inference**—**not** the OpenAI cloud API. The **approved** implementation uses **`faster-whisper`** **in-process** in the same Python server (see **`TechStack.md`**). Other runtimes (**`whisper.cpp`**, **`openai-whisper`**) remain **fallbacks** if documented. |
+| **License / cost** | Inference code and tooling must be **open-source**; model weights used must be **freely usable** for local use (e.g. Whisper **checkpoint** files on disk). **No paid** speech APIs (no Google/Azure/OpenAI hosted STT for v1). |
+| **Offline** | Model files and inference run **on the laptop** (CPU-first on typical laptops; **NVIDIA GPU + CUDA** optional on **Windows 11** and **Ubuntu** if documented—Whisper benefits from GPU when available). |
+| **Language** | **English** for v1 (Whisper **English-only** or `language=en` / task configuration—document chosen model size, e.g. `base` / `small`). |
+| **Input** | **Microphone** audio from the browser: **MediaRecorder** chunks, **WebSocket** stream, or **POST** of short segments—exact transport in §12. |
+| **Output** | **Text** inserted at the cursor or appended per UX rules; **no audio output**. |
+
+**Preferred implementation (v1)**
+
+1. **Single Python web server** (recommended): browser sends audio to **`localhost:8000`**; server runs **`faster-whisper`** in the **same process** as **FastAPI** / **Uvicorn**, behind a single **`SttService`** (or equivalent) abstraction in code.  
+2. **Browser-side Whisper** (optional / advanced): **`transformers.js`** or **Whisper WASM** with bundled weights—only if bundle size and offline packaging are acceptable.
+
+**Fallback (non-preferred):** **Vosk**, **`whisper.cpp`** as subprocess, or **`openai-whisper`** only if **`faster-whisper`** cannot be used—document why; product preference remains **Whisper-class** quality.
+
+## 7. Authentication, database, and permissions
+
+### 7.1 Database
+
+- **SQLite** embedded database (file-backed; document path, e.g. **`./data/dictationpad.db`**, and any override in application settings **with caution**).
+- Stores at minimum: **users** (credentials + flags), **application settings** key/value (or structured table), and any metadata needed for sessions.
+- **Operator tooling** (DB Browser for SQLite, optional **`sqlite-web`** for browser UI) is specified in **`TechStack.md`**; coordinate reads/writes with the running app to avoid **`database is locked`** errors.
+
+### 7.2 Simple authentication
+
+- **Login** with **user id** + **password** (form POST or JSON API).
+- **Passwords** stored using a **strong one-way hash** (e.g. **bcrypt** or **Argon2** via a maintained Python library)—never plain text.
+- **Session** after login: **HTTP-only, Secure (when HTTPS), SameSite** cookie or server-side session store (TBD); **logout** invalidates session.
+
+### 7.3 Permission model
+
+| Field / concept | Meaning |
+|-----------------|--------|
+| **`IsAdministrator`** | Boolean (or equivalent) on the user record. **`true`** → full admin capabilities; **`false`** → standard user. |
+| **Administrator** | User with **`IsAdministrator = true`**. Seeded at install (e.g. default `admin` user) or created via first-run flow—document in README. |
+| **Standard user** | **`IsAdministrator = false`**: editor + dictation only; **no** Admin tab, **no** user management, **no** application settings API (enforced server-side). |
+
+### 7.4 Authorisation rules
+
+- All **mutating** APIs (save document, STT upload, etc.) require an **authenticated** session.
+- **User management** and **application settings** APIs: **only** if **`IsAdministrator`** on the current principal.
+- Return **403 Forbidden** if a non-admin calls admin-only endpoints (UI hides Admin tab; server still must enforce).
+
+## 8. Functional requirements (high level)
+
+- **Login / logout** for all users.
+- **List, open, save, create** text/Markdown documents.
+- **Editor UI:** source editor for Markdown (e.g. split **raw + preview** or tab toggle).
+- **Dictation control:** start/stop (or push-to-talk), visual indicator when listening, show **interim/partial** text if the engine supports it (optional).
+- **Admin tab** (visible **only** when **`IsAdministrator`**):
+  - **Users:** add user (user id + initial password or invite flow), list users, disable/delete (v1 scope TBD), set or clear **`IsAdministrator`** where allowed (e.g. only another admin).
+  - **Application settings:** **Whisper** model size/path or cache location, data directory, feature flags, **SQLite** database path overrides (**with caution**), etc.—persisted in **SQLite** (or config table) and applied on restart or live where safe.
+- **Skills** (admin): define/enable/disable **dictation or formatting skills** (exact format TBD)—may live in DB or `skills/` directory; **non-admins** cannot author skills.
+
+## 9. API documentation and testing
+
+- Expose **OpenAPI 3** metadata for the HTTP API.
+- Provide **Swagger UI** at a documented path. The **approved** stack serves interactive docs at **`/docs`** (and **ReDoc** at **`/redoc`**) via **FastAPI**—see **`TechStack.md`**.
+- **Note:** Admin endpoints must still enforce **`IsAdministrator`**; interactive OpenAPI UI is for **trusted local use** on **`localhost:8000`**, not a public attack surface.
+
+## 10. Repository layout (source code)
+
+Application **source** lives under **`src/`** at the **repository root**. **Start/stop** helpers (**`start.sh`**, **`start.ps1`**, etc.) live at the **repository root**. Other roots (e.g. **`documents/`**, **`data/`**, optional **`scripts/`**, repo-level **`skills/`**) may exist alongside **`src/`** as the implementation grows.
+
+**Normative structure:**
+
+```
+src/
+  backend/     # Python: FastAPI app, Uvicorn entrypoint, SQLAlchemy models, auth, API routes, SttService / faster-whisper integration
+  frontend/    # Browser SPA source (e.g. Vite); build emits static assets consumed by the backend
+```
+
+| Path | Purpose |
+|------|--------|
+| **`src/backend/`** | **FastAPI** application package(s), session/auth, **REST/WebSocket** handlers, **`SttService`**, configuration loading; **`uvicorn`** targets a module under this tree (exact import path in README). |
+| **`src/frontend/`** | **SPA** source (TypeScript/HTML/CSS, **Vite** per **`TechStack.md`**). **Production build output** is integrated into whatever directory the backend serves as static files (exact copy target—e.g. under **`src/backend/static/`** or a documented **`dist/`** path—is specified in **`TechStack.md`** / README). |
+
+**Not** required to live under **`src/`:** user **document** files (§5), **`skills/`** payloads referenced in §8 (may remain repo-root **`skills/`** or under **`data/`**), **SQLite** file (e.g. **`./data/dictationpad.db`**), and **Whisper** model caches—their locations are **configurable** and documented in README / settings.
+
+## 11. Implementation stack (normative)
+
+The following is the **approved** implementation; it aligns with **`TechStack.md`** for versions and tooling.
+
+| Layer | Choice |
+|-------|--------|
+| **Runtime** | **Single Python process** — **FastAPI** (ASGI) served by **Uvicorn** (or equivalent), **Python 3.12+**. |
+| **Port** | **`8000`** default (**127.0.0.1**). |
+| **Persistence** | **SQLite** + **SQLAlchemy 2.0** (or **SQLModel**). |
+| **Auth** | Session-based login; password hashing (**bcrypt** / **Argon2**); route dependencies for **current user** and admin checks. |
+| **Frontend** | **Vite**-built SPA from **`src/frontend/`**; static assets served by the **same** FastAPI app from **`src/backend/`** (or documented static mount path). **Admin** tab gated using **`IsAdministrator`** from **`/api/me`** (or equivalent). |
+| **STT** | **`faster-whisper`** **in-process**; abstracted behind **`SttService`** (or equivalent). **Vosk** / **`whisper.cpp`** / **`openai-whisper`** only as documented fallbacks. |
+| **Start / stop** | **Ubuntu:** shell scripts; **Windows 11:** PowerShell (see **`TechStack.md`**). |
+| **Supported hosts** | **Windows 11** and **Ubuntu** laptops (v1); see §4. |
+
+**Historical note:** Earlier versions of this spec suggested **Spring Boot**, **H2**, and **port 8008**. That path is **deprecated** in favor of the stack above.
+
+## 12. Open points for implementation (not blocking this spec)
+
+- Default **model size** (`tiny` / `base` / `small`) for English **laptop** CPU on **Windows 11** vs **Ubuntu** (document RAM guidance).
+- Exact **audio transport**: WebSocket binary vs chunked **POST** vs client-side VAD.
+- **Skills** file format (YAML/JSON/`.md` in a `skills/` directory) and how they alter dictation or editor behavior.
+- **Mic permission** UX copy (consistent messaging on **Windows 11** and **Ubuntu**); browser matrix is narrowed to **Chrome / Edge / Firefox** on supported hosts (§4).
+- Default **bootstrap admin** user id/password policy (force change on first login, etc.).
+- Whether **Windows on ARM** and which **Ubuntu** releases (minimum LTS) are **certified** in README.
+
+---
+
+**Project name:** DictationPad  
+**Owner context:** **Laptop** deployment on **Windows 11** or **Ubuntu**; local, offline **Whisper** STT; browser + **single Python server** on **port 8000**; **SQLite**; **OpenAPI/Swagger** via **FastAPI**; details in **`TechStack.md`**.
